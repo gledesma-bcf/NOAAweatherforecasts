@@ -2,19 +2,19 @@
 import argparse
 import os
 import sys
+import tempfile
 import zipfile
-from datetime import date
 from pathlib import Path
-from urllib.parse import urlparse
 
 import requests
 
 GITHUB_API = "https://api.github.com"
+FRESNO_AIRPORT_MARKER = "fresno airport"
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Download all release assets for a GitHub repository."
+        description="Download Fresno Airport Rain Gauge PDFs from past GitHub releases."
     )
     parser.add_argument(
         "repo",
@@ -81,28 +81,61 @@ def download_asset(asset: dict, output_dir: Path, headers: dict[str, str]) -> Pa
     return target_path
 
 
+def is_fresno_airport_pdf(name: str) -> bool:
+    return name.lower().endswith(".pdf") and FRESNO_AIRPORT_MARKER in name.lower()
+
+
+def extract_fresno_airport_pdf(
+    archive_path: Path, output_dir: Path
+) -> list[Path]:
+    downloaded: list[Path] = []
+
+    with zipfile.ZipFile(archive_path, "r") as archive:
+        for member in archive.infolist():
+            if member.is_dir() or not is_fresno_airport_pdf(member.filename):
+                continue
+
+            pdf_name = Path(member.filename).name
+            target_path = output_dir / pdf_name
+            with archive.open(member) as source, target_path.open("wb") as target:
+                for chunk in iter(lambda: source.read(8192), b""):
+                    target.write(chunk)
+            downloaded.append(target_path)
+
+    return downloaded
+
+
 def download_release(release: dict, output_dir: Path, headers: dict[str, str]) -> list[Path]:
     release_dir = output_dir / release["tag_name"]
     release_dir.mkdir(parents=True, exist_ok=True)
 
     downloaded: list[Path] = []
     for asset in release.get("assets", []):
-        downloaded.append(download_asset(asset, release_dir, headers))
+        asset_name = (asset["name"] or asset["label"] or "").lower()
+
+        if asset_name.endswith(".pdf"):
+            if is_fresno_airport_pdf(asset_name):
+                downloaded.append(download_asset(asset, release_dir, headers))
+            continue
+
+        if not asset_name.endswith(".zip"):
+            continue
+
+        with tempfile.NamedTemporaryFile(suffix=".zip") as archive_file:
+            response = requests.get(
+                asset["browser_download_url"], headers=headers, stream=True
+            )
+            response.raise_for_status()
+            with response:
+                for chunk in response.iter_content(chunk_size=8192):
+                    if chunk:
+                        archive_file.write(chunk)
+            archive_file.flush()
+            downloaded.extend(
+                extract_fresno_airport_pdf(Path(archive_file.name), release_dir)
+            )
 
     return downloaded
-
-
-def zip_output_dir(output_dir: Path, archive_name: str | None = None) -> Path:
-    archive_date = date.today().isoformat()
-    archive_name = archive_name or f"Weather Records_{archive_date}.zip"
-    archive_path = output_dir.parent / archive_name
-
-    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for file_path in sorted(output_dir.rglob("*")):
-            if file_path.is_file():
-                archive.write(file_path, file_path.relative_to(output_dir.parent))
-
-    return archive_path
 
 
 def main() -> int:
@@ -133,9 +166,6 @@ def main() -> int:
             print(f"Downloaded {len(downloaded)} asset(s) for {release['tag_name']}")
         else:
             print(f"No assets found for {release['tag_name']}")
-
-    archive_path = zip_output_dir(output_dir)
-    print(f"Created archive: {archive_path}")
 
     return 0
 
